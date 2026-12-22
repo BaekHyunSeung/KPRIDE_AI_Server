@@ -1,0 +1,6 @@
+cryptography==49.0.0
+fastapi==0.128.0
+grpcio==1.82.1
+protobuf==7.35.1
+python-dotenv==1.2.1
+uvicorn==0.40.0

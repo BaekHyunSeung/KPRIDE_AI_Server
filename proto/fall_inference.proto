@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package skeleton.telemetry;
+
+option cc_enable_arenas = true;
+
+// ---------------------------------------------------------------------------
+// Handshake
+// ---------------------------------------------------------------------------
+message ConnectRequest {
+  string device_id = 1; // UUID of the edge node
+  int64 timestamp_ms = 2; // wall-clock epoch milliseconds
+  string nonce = 3; // random, single-use, 16-32 hex chars
+  bytes signature = 4; // Ed25519 over SKELETON-CONNECT-V1|...
+}
+
+message ConnectResponse {
+  bool success = 1;
+  string session_id = 2; // UUIDv7, empty when success == false
+  string message = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Keypoint payload
+// ---------------------------------------------------------------------------
+message CoordinateTransform {
+  uint32 norm_width = 1; // model input width, e.g. 640
+  uint32 norm_height = 2; // model input height, e.g. 640
+  uint32 target_width = 3; // backend multiplier for x, e.g. 1920
+  uint32 target_height = 4; // backend multiplier for y, e.g. 1080
+  bool letterboxed = 5; // edge removed padding before normalising
+}
+
+message Keypoint {
+  uint32 joint_id = 1;
+  float x = 2; // normalised [0,1] relative to target canvas
+  float y = 3; // normalised [0,1] relative to target canvas
+  float confidence = 4; // [0,1]
+}
+
+// One frame carries at most one person.
+message SkeletonFrame {
+  uint64 frame_seq = 1; // monotonic source frame sequence; gaps allowed
+  int64 capture_ts_ns = 2; // epoch nanoseconds at capture
+  float bbox_confidence = 3; // [0,1]; 0 when no person is detected
+  repeated Keypoint keypoints = 4; // empty when no person is detected
+}
+
+message SkeletonBatch {
+  string batch_id = 1; // UUIDv7, database primary key
+  string device_id = 2; // UUID of the edge node
+  string session_id = 3; // UUID returned by Handshake
+  uint64 batch_seq = 4; // monotonic per session/device
+  int64 window_start_ts_ns = 5;
+  int64 window_end_ts_ns = 6;
+  CoordinateTransform coord_transform = 8;
+  repeated SkeletonFrame frames = 9;
+  bytes payload_signature = 10; // Ed25519 over the canonical batch bytes
+}
+
+// ---------------------------------------------------------------------------
+// Acknowledgement
+// ---------------------------------------------------------------------------
+message BatchAck {
+  string device_id = 1;
+  string session_id = 2;
+  string batch_id = 3;
+  bool success = 4; // true = persisted, false = rejected
+  string error = 5; // empty when success == true
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+service SkeletonTelemetryService {
+  rpc Handshake(ConnectRequest) returns (ConnectResponse);
+  rpc StreamKeypointBatches(stream SkeletonBatch) returns (stream BatchAck);
+}
