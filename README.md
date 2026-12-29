@@ -1,7 +1,5 @@
 # 낙상 감지 AI 서버
 
-`rev01/proto/fall_inference.proto`와 동일한 스키마로 **엣지 장치를 인증하고 수신한 스켈레톤 배치의 형식을 검증**한다. FastAPI는 HTTP 헬스체크를 제공한다. DB나 배치 저장은 연결하지 않았다.
-
 ## 실행
 
 Python 3.10 이상. `Project` 폴더에서 실행한다.
@@ -34,8 +32,8 @@ python -m ai_server.main
 ## gRPC 연결 흐름
 
 1. **`Handshake`** — `device_id`, epoch 밀리초 `timestamp_ms`, 일회용 16~32자리 16진수 `nonce`, Ed25519 서명을 보낸다. 서명 대상은 ASCII 문자열 `SKELETON-CONNECT-V1|<device_id>|<timestamp_ms>|<nonce>`다. 서버는 공개키로 서명을 확인하고, ±60초 시각 범위와 nonce 재사용 여부를 검증한 뒤 UUIDv7 `session_id`를 발급한다. 세션과 nonce는 메모리에만 유지되므로 서버 재시작 후에는 다시 인증해야 한다.
-2. **`StreamKeypointBatches`** — 장치와 `session_id`의 일치 여부, 배치·프레임 시각과 순서, 관절 ID·좌표·신뢰도 범위를 확인한다. 엣지의 정상 전송 단위는 15프레임(0.5초)이며, 서버는 빈 배치를 거절한다. 선택 필드인 `payload_signature`는 길이만 검증한다. Ed25519 서명 검증은 장치 인증용 `Handshake`에서 수행한다.
-3. **`BatchAck`** — `rev01` 계약의 `success=true`는 저장 완료를 뜻하므로, 현재 서버는 이를 반환하지 않는다. 형식 검증을 통과한 배치는 `success=false`, `error="batch validated; not persisted"`로 응답한다. 형식이나 세션이 잘못된 배치는 해당 검증 오류를 돌려준다.
+2. **`StreamKeypointBatches`** — 장치와 `session_id`의 일치 여부, 배치·프레임 시각과 순서, 관절 ID·좌표·신뢰도 범위를 확인한다. 엣지의 정상 전송 단위는 15프레임(0.5초)이며, 서버는 빈 배치를 거절한다. 마지막으로 필수 필드인 `payload_signature`를 장치 공개키로 검증한다. 서명 대상은 엣지 `canonical.cpp`와 같은 `SKELETON-BATCH-V1` 정규화 바이트(`batch_signing_bytes`)이며, 서명이 없거나 배치가 변조되면 거절한다.
+3. **`BatchAck`** — 배치를 정상 수신하면 `success=true`(`error`는 빈 값)로 응답한다. 형식, 세션, 서명이 잘못된 배치는 `success=false`와 해당 오류를 돌려준다.
 
 ## Proto 재생성 및 테스트
 

@@ -8,4 +8,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-/ai_server/data/
+/data/
+
