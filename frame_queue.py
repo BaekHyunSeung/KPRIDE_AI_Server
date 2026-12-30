@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections import deque
 from itertools import islice
@@ -9,6 +10,7 @@ from ai_server.proto import fall_inference_pb2 as pb
 NUM_JOINTS = 17
 WINDOW_FRAMES = 60  # two seconds at 30 fps
 STRIDE_FRAMES = 15
+MAX_ABSENT_FRAMES = 15  # consecutive frames without a person that clear the queue
 MISSING_JOINT = (0.0, 0.0, 0.0)
 
 logger = logging.getLogger("uvicorn.error")
@@ -16,7 +18,7 @@ logger = logging.getLogger("uvicorn.error")
 
 class QueuedFrame(NamedTuple):
     capture_ts_ns: int
-    # (x, y, confidence) in target pixels, indexed by joint_id. Empty when no person.
+    # (x, y, confidence) in target pixels, indexed by joint_id.
     keypoints: tuple[tuple[float, float, float], ...]
 
 
@@ -50,12 +52,22 @@ class _DeviceFrames:
     def __init__(self, session_id: str, max_frames: int) -> None:
         self.session_id = session_id
         self.last_batch_seq = 0
-        self.last_frame_seq = 0
+        self.last_frame_seq: int | None = None  # None when continuity is broken
+        self.absent = 0
         self.frames: deque[QueuedFrame] = deque(maxlen=max_frames)
+
+    def store(self, frame: QueuedFrame) -> None:
+        if frame.keypoints:
+            self.frames.append(frame)
+            self.absent = 0
+            return
+        self.absent += 1
+        if self.absent >= MAX_ABSENT_FRAMES:
+            self.frames.clear()
 
 
 class FrameQueue:
-    """Contiguous frames per device, restored to pixels and gap-filled on arrival."""
+    """Frames with a person per device, restored to pixels and gap-filled on arrival."""
 
     def __init__(self, max_frames: int, max_gap: int) -> None:
         if max_frames < WINDOW_FRAMES:
@@ -63,6 +75,8 @@ class FrameQueue:
         self.max_frames = max_frames
         self.max_gap = max_gap
         self._devices: dict[str, _DeviceFrames] = {}
+        self._ready: dict[str, None] = {}  # insertion-ordered devices with a full window
+        self._available = asyncio.Event()
 
     def append(self, batch: pb.SkeletonBatch) -> None:
         """Store one validated batch."""
@@ -88,26 +102,40 @@ class FrameQueue:
         height = batch.coord_transform.target_height
         for source in batch.frames:
             frame = _restore(source, width, height)
-            if device.frames:
+            if device.last_frame_seq is not None:
                 gap = source.frame_seq - device.last_frame_seq - 1
                 if gap > self.max_gap:
                     self._reset(batch.device_id, device, f"{gap} consecutive frames missing")
                 elif gap:
-                    device.frames.extend(_interpolate(device.frames[-1], frame, gap))
-            device.frames.append(frame)
+                    before = QueuedFrame(0, ()) if device.absent else device.frames[-1]
+                    for filled in _interpolate(before, frame, gap):
+                        device.store(filled)
+            device.store(frame)
             device.last_frame_seq = source.frame_seq
+        if len(device.frames) >= WINDOW_FRAMES:
+            self._ready[batch.device_id] = None
+            self._available.set()
+        else:
+            self._ready.pop(batch.device_id, None)
 
     @staticmethod
     def _reset(device_id: str, device: _DeviceFrames, reason: str) -> None:
         logger.warning("frame queue reset for %s: %s", device_id, reason)
         device.frames.clear()
+        device.last_frame_seq = None
+        device.absent = 0
 
-    def next_window(self, device_id: str) -> tuple[QueuedFrame, ...] | None:
-        """Return the oldest 60-frame window and advance by one stride."""
-        device = self._devices.get(device_id)
-        if device is None or len(device.frames) < WINDOW_FRAMES:
-            return None
-        window = tuple(islice(device.frames, WINDOW_FRAMES))
+    async def next_window(self) -> tuple[str, tuple[QueuedFrame, ...]]:
+        """Wait for a 60-frame window, serving devices in turn, and advance by one stride."""
+        while not self._ready:
+            self._available.clear()
+            await self._available.wait()
+        device_id = next(iter(self._ready))
+        del self._ready[device_id]
+        frames = self._devices[device_id].frames
+        window = tuple(islice(frames, WINDOW_FRAMES))
         for _ in range(STRIDE_FRAMES):
-            device.frames.popleft()
-        return window
+            frames.popleft()
+        if len(frames) >= WINDOW_FRAMES:
+            self._ready[device_id] = None
+        return device_id, window
