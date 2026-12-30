@@ -34,14 +34,14 @@ docker compose ps
 
 `db`가 `healthy`이면 정상이다. PostgreSQL 컨테이너가 계정과 DB `kpride`를 만들고, 데이터는 `db-data` 볼륨에 보관한다. 포트는 Jetson 안의 `127.0.0.1:5432`에만 열린다. 테이블은 서버가 시작할 때 `schema.sql`로 자동 생성한다.
 
-서버는 Python 3.10 이상과 JetPack의 TensorRT로 실행한다. 엔진은 이 Jetson에서 만든다. `.onnx`와 `.onnx.data`는 같은 폴더에 있어야 한다.
+서버는 Python 3.10과 JetPack의 TensorRT로 실행한다. Jetson의 `python3`가 3.12여도 가상환경은 `python3.10`으로 만든다. 엔진은 각 Jetson에서 다시 만든다. `.onnx`와 `.onnx.data`는 같은 폴더에 있어야 한다. 자세한 설치 순서는 `SERVER_SETUP.md`를 따른다.
 
 ```shell
 # ai_server 폴더에서
 /usr/src/tensorrt/bin/trtexec --onnx=models/ctr_gcn_binary.onnx --saveEngine=models/ctr_gcn_binary_fp16.engine --fp16
 
 # ai_server의 상위 폴더에서
-python3 -m venv --system-site-packages ai_server/.venv
+python3.10 -m venv --system-site-packages ai_server/.venv
 source ai_server/.venv/bin/activate
 python -m pip install -r ai_server/requirements.txt
 python -m ai_server.main
