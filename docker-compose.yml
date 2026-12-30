@@ -5,6 +5,8 @@ services:
       POSTGRES_USER: kpride
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: kpride
+    ports:
+      - "127.0.0.1:5432:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:
@@ -12,24 +14,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-    restart: unless-stopped
-
-  server:
-    build: .
-    runtime: nvidia
-    depends_on:
-      db:
-        condition: service_healthy
-    env_file: .env
-    environment:
-      APP_HOST: 0.0.0.0
-      GRPC_HOST: 0.0.0.0
-      DATABASE_URL: postgresql://kpride:${POSTGRES_PASSWORD}@db:5432/kpride
-    ports:
-      - "50051:50051"
-      - "8000:8000"
-    volumes:
-      - ./models:/app/ai_server/models
     restart: unless-stopped
 
 volumes:

@@ -16,54 +16,71 @@
 | `schema.sql` | `devices`, `sessions` 테이블 정의 |
 | `proto/` | gRPC 메시지 정의와 생성된 Python 코드 |
 
-## Docker로 실행
+## 실행
 
-Jetson에 Docker와 NVIDIA Container Toolkit이 설치되어 있어야 한다. JetPack에는 기본으로 들어 있다. 저장소 폴더 이름은 `ai_server`여야 한다.
+DB만 Docker로 켜고, 서버는 Jetson에서 직접 실행한다. 저장소 폴더 이름은 `ai_server`여야 한다. Docker 명령은 일반 계정으로 실행한다. 계정이 `docker` 그룹에 있어야 한다.
 
 ```shell
 cd ai_server
 cp .env.example .env
 ```
 
-`.env`의 `POSTGRES_PASSWORD`에 DB 비밀번호를 넣는다. 이후 아래 명령 하나로 PostgreSQL과 서버가 함께 실행된다.
+`.env`의 `POSTGRES_PASSWORD`와 `DATABASE_URL`에 같은 DB 비밀번호를 넣는다. 그다음 DB를 켠다.
 
 ```shell
-sudo docker compose up -d --build
-sudo docker compose logs -f server
+docker compose up -d
+docker compose ps
+```
+
+`db`가 `healthy`이면 정상이다. PostgreSQL 컨테이너가 계정과 DB `kpride`를 만들고, 데이터는 `db-data` 볼륨에 보관한다. 포트는 Jetson 안의 `127.0.0.1:5432`에만 열린다. 테이블은 서버가 시작할 때 `schema.sql`로 자동 생성한다.
+
+서버는 Python 3.10 이상과 JetPack의 TensorRT로 실행한다. 엔진은 이 Jetson에서 만든다. `.onnx`와 `.onnx.data`는 같은 폴더에 있어야 한다.
+
+```shell
+# ai_server 폴더에서
+/usr/src/tensorrt/bin/trtexec --onnx=models/ctr_gcn_binary.onnx --saveEngine=models/ctr_gcn_binary_fp16.engine --fp16
+
+# ai_server의 상위 폴더에서
+python3 -m venv --system-site-packages ai_server/.venv
+source ai_server/.venv/bin/activate
+python -m pip install -r ai_server/requirements.txt
+python -m ai_server.main
 ```
 
 - HTTP: `http://<Jetson IP>:8000/health` → `{"status":"ok"}`
 - gRPC: `<Jetson IP>:50051` → `skeleton.telemetry.SkeletonTelemetryService`. gRPC에 TLS는 구성하지 않았다.
 
-- PostgreSQL 컨테이너가 계정과 DB `kpride`를 만들고, 데이터는 `db-data` 볼륨에 보관한다. 테이블은 서버가 시작할 때 `schema.sql`로 자동 생성한다.
-- 서버 컨테이너는 처음 실행할 때 TensorRT 엔진을 이 Jetson에 맞게 만든다. 몇 분 걸릴 수 있고, 만든 엔진은 `models/`에 저장해 다음 실행부터 재사용한다.
-- `Dockerfile`의 기본 이미지는 JetPack 6.1(L4T 36.4)용이다. 다른 버전이면 `cat /etc/nv_tegra_release`로 확인한 뒤 `sudo docker compose build --build-arg L4T_TAG=r36.x.x`로 빌드한다.
+서버가 시작하면 엔진을 읽고, 읽기에 실패하면 종료한다. 모델 입출력은 위 `trtexec` 결과와, 서버 시작 로그의 `AI server started`로 확인한다.
 
 ```shell
-# 중지 (DB 데이터는 유지)
-sudo docker compose down
+# DB 중지 (데이터는 유지)
+docker compose down
 
-# 중지하고 DB 데이터까지 삭제
-sudo docker compose down -v
+# DB 중지하고 데이터까지 삭제
+docker compose down -v
 ```
 
 서버가 시작하고 종료할 때 모든 활성 세션을 닫으므로, DB 하나에는 서버 하나만 연결한다.
 
+서버 전체를 Docker로 올리는 작업은 모델 입출력을 확인한 뒤에 한다. `Dockerfile`과 `docker-entrypoint.sh`는 그때 사용한다.
+
 ## 설정
 
-Docker로 실행하면 Compose가 `.env`를 읽고 DB 접속 주소와 수신 주소를 컨테이너에 맞게 지정한다. 직접 실행할 때는 `DATABASE_URL`도 채운다. 실행 환경에 이미 지정된 변수는 `.env`보다 우선한다.
+실행 환경에 이미 지정된 변수는 `.env`보다 우선한다.
 
 ```ini
 POSTGRES_PASSWORD=<비밀번호>
 DATABASE_URL=postgresql://kpride:<비밀번호>@127.0.0.1:5432/kpride
+APP_HOST=0.0.0.0
+GRPC_HOST=0.0.0.0
 ```
 
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
-| `POSTGRES_PASSWORD` | 없음 (Docker 실행 시 필수) | Docker로 만드는 DB의 `kpride` 계정 비밀번호 |
-| `APP_HOST` | `127.0.0.1` | HTTP 주소 |
+| `POSTGRES_PASSWORD` | 없음 (필수) | Docker로 만드는 DB의 `kpride` 계정 비밀번호 |
+| `APP_HOST` | `127.0.0.1` | HTTP 주소. 다른 기기에서 접속하려면 `0.0.0.0` |
 | `APP_PORT` | `8000` | HTTP 포트 |
-| `GRPC_HOST` | `127.0.0.1` | gRPC 주소. 다른 기기에서 접속하려면 `0.0.0.0` 등으로 지정 |
+| `GRPC_HOST` | `127.0.0.1` | gRPC 주소. 다른 기기에서 접속하려면 `0.0.0.0` |
 | `GRPC_PORT` | `50051` | gRPC 포트 |
 | `DATABASE_URL` | 없음 (필수) | PostgreSQL 접속 주소 |
 | `SESSION_IDLE_TIMEOUT_SEC` | `300` | 세션 유휴 제한 시간(초). 1~86400 |
@@ -71,42 +88,12 @@ DATABASE_URL=postgresql://kpride:<비밀번호>@127.0.0.1:5432/kpride
 | `MAX_INTERPOLATED_FRAMES` | `5` | 보간할 최대 연속 누락 프레임 수. 1~60 |
 | `MODEL_ENGINE_PATH` | `models/ctr_gcn_binary_fp16.engine` | TensorRT 엔진 경로. 상대 경로는 `ai_server` 폴더 기준 |
 
-## 직접 실행
-
-Docker 없이 실행할 때만 필요하다. Python 3.10 이상, TensorRT 10 이상, PostgreSQL이 설치된 Jetson에서 진행한다.
-
-```shell
-sudo apt install postgresql python3-libnvinfer
-
-# 처음 한 번만 현재 일반 계정에 DB 관리 권한을 준다.
-cd /tmp && sudo -u postgres createuser --superuser "$USER" && cd -
-
-# 계정과 DB 생성은 일반 계정에서 처리한다.
-createuser --pwprompt kpride
-createdb --owner kpride kpride
-
-# 엔진 생성 (.onnx와 .onnx.data는 같은 폴더에 있어야 한다)
-/usr/src/tensorrt/bin/trtexec --onnx=ai_server/models/ctr_gcn_binary.onnx --saveEngine=ai_server/models/ctr_gcn_binary_fp16.engine --fp16
-
-# 서버 실행
-python3 -m venv --system-site-packages .venv
-source .venv/bin/activate
-python -m pip install -r ai_server/requirements.txt
-python -m ai_server.main
-```
-
-직접 실행할 때는 서버가 `127.0.0.1`에서만 요청을 받는다. 다른 기기에서 접속하려면 `.env`에서 `APP_HOST`와 `GRPC_HOST`를 `0.0.0.0`으로 바꾼다.
-
 ## 엣지 기기 등록
 
 `bhoaneyes_keygen`이 만든 `device_id`와 16진수 공개키를 `devices` 테이블에 넣는다. 개인키는 엣지에만 둔다. 변경 사항은 서버 재시작 없이 반영된다.
 
 ```shell
-# Docker로 실행 중일 때
-sudo docker compose exec db psql -U kpride -d kpride
-
-# 직접 실행 중일 때
-psql -h 127.0.0.1 -U kpride -d kpride
+docker compose exec db psql -U kpride -d kpride
 ```
 
 ```sql
