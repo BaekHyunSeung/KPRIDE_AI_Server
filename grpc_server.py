@@ -203,6 +203,10 @@ class SkeletonTelemetry(rpc.SkeletonTelemetryServiceServicer):
                 ack.error = "server temporarily unavailable"
             else:
                 ack.success = True
+                logger.info(
+                    "received batch device=%s seq=%d id=%s frames=%d",
+                    batch.device_id, batch.batch_seq, batch.batch_id, len(batch.frames),
+                )
             yield ack
 
 

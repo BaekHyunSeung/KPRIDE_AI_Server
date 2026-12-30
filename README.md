@@ -2,67 +2,29 @@
 
 엣지 기기를 인증하고 gRPC로 스켈레톤 배치를 받아 CTR-GCN 모델로 낙상을 감지한다. 추론에 TensorRT를 쓰므로 Jetson에서 실행한다.
 
+**Jetson 설치, DB 실행, 서버 기동, 엣지 기기 등록, 엣지 연결은 [SERVER_SETUP.md](SERVER_SETUP.md)를 따른다.** 다른 사람이 서버를 올릴 때도 그 문서를 보면 된다.
+
 ## 구성
 
 | 파일 | 역할 |
 | --- | --- |
 | `main.py` | 설정 로드, 서버 시작·종료, 유휴 세션 정리, `/health` |
-| `grpc_server.py` | Handshake, 배치 검증, 서명 확인, ACK 응답 |
+| `grpc_server.py` | Handshake, 배치 검증, 서명 확인, ACK 응답, 수신 로그 |
 | `frame_queue.py` | 좌표 복원, 누락 처리, 기기별 프레임 큐 |
 | `channel_converter.py` | 60프레임을 CTR-GCN 입력으로 변환 |
-| `inference.py` | TensorRT 추론과 낙상 판정 |
+| `inference.py` | TensorRT 추론, 낙상 판정, 수신부터 결과까지 시간 로그 |
 | `models/` | CTR-GCN ONNX 모델과 TensorRT 엔진 |
 | `db.py` | PostgreSQL 기기 조회와 세션 관리 |
 | `schema.sql` | `devices`, `sessions` 테이블 정의 |
 | `proto/` | gRPC 메시지 정의와 생성된 Python 코드 |
+| `SERVER_SETUP.md` | Jetson 설치와 실행 절차 |
 
-## 실행
-
-DB만 Docker로 켜고, 서버는 Jetson에서 직접 실행한다. 저장소 폴더 이름은 `ai_server`여야 한다. Docker 명령은 일반 계정으로 실행한다. 계정이 `docker` 그룹에 있어야 한다.
-
-```shell
-cd ai_server
-cp .env.example .env
-```
-
-`.env`의 `POSTGRES_PASSWORD`와 `DATABASE_URL`에 같은 DB 비밀번호를 넣는다. 그다음 DB를 켠다.
-
-```shell
-docker compose up -d
-docker compose ps
-```
-
-`db`가 `healthy`이면 정상이다. PostgreSQL 컨테이너가 계정과 DB `kpride`를 만들고, 데이터는 `db-data` 볼륨에 보관한다. 포트는 Jetson 안의 `127.0.0.1:5432`에만 열린다. 테이블은 서버가 시작할 때 `schema.sql`로 자동 생성한다.
-
-서버는 Python 3.10과 JetPack의 TensorRT로 실행한다. Jetson의 `python3`가 3.12여도 가상환경은 `python3.10`으로 만든다. 엔진은 각 Jetson에서 다시 만든다. `.onnx`와 `.onnx.data`는 같은 폴더에 있어야 한다. 자세한 설치 순서는 `SERVER_SETUP.md`를 따른다.
-
-```shell
-# ai_server 폴더에서
-/usr/src/tensorrt/bin/trtexec --onnx=models/ctr_gcn_binary.onnx --saveEngine=models/ctr_gcn_binary_fp16.engine --fp16
-
-# ai_server의 상위 폴더에서
-python3.10 -m venv --system-site-packages ai_server/.venv
-source ai_server/.venv/bin/activate
-python -m pip install -r ai_server/requirements.txt
-python -m ai_server.main
-```
+현재 실행 방식은 PostgreSQL만 Docker로 켜고, 서버는 Jetson의 Python 3.10 가상환경에서 직접 실행하는 것이다. 저장소 폴더 이름은 `ai_server`여야 한다. Docker 명령은 일반 계정으로 실행한다.
 
 - HTTP: `http://<Jetson IP>:8000/health` → `{"status":"ok"}`
 - gRPC: `<Jetson IP>:50051` → `skeleton.telemetry.SkeletonTelemetryService`. gRPC에 TLS는 구성하지 않았다.
 
-서버가 시작하면 엔진을 읽고, 읽기에 실패하면 종료한다. 모델 입출력은 위 `trtexec` 결과와, 서버 시작 로그의 `AI server started`로 확인한다.
-
-```shell
-# DB 중지 (데이터는 유지)
-docker compose down
-
-# DB 중지하고 데이터까지 삭제
-docker compose down -v
-```
-
-서버가 시작하고 종료할 때 모든 활성 세션을 닫으므로, DB 하나에는 서버 하나만 연결한다.
-
-서버 전체를 Docker로 올리는 작업은 모델 입출력을 확인한 뒤에 한다. `Dockerfile`과 `docker-entrypoint.sh`는 그때 사용한다.
+서버가 시작하면 엔진을 읽고, 읽기에 실패하면 종료한다. 서버가 시작하고 종료할 때 모든 활성 세션을 닫으므로, DB 하나에는 서버 하나만 연결한다.
 
 ## 설정
 
@@ -90,36 +52,34 @@ GRPC_HOST=0.0.0.0
 
 ## 엣지 기기 등록
 
-`bhoaneyes_keygen`이 만든 `device_id`와 16진수 공개키를 `devices` 테이블에 넣는다. 개인키는 엣지에만 둔다. 변경 사항은 서버 재시작 없이 반영된다.
+서버는 DB `devices` 테이블에 있는 기기만 Handshake를 받는다. 등록에는 엣지의 `device_id`와 64자리 16진수 공개키가 필요하다. 개인키는 엣지에만 둔다. 공개키는 16진수 그대로 SQL의 `decode(..., 'hex')`로 넣는다. 변경 사항은 서버 재시작 없이 반영된다.
 
-```shell
-docker compose exec db psql -U kpride -d kpride
-```
+값을 어디서 찾고, 어떤 순서로 넣는지는 [SERVER_SETUP.md](SERVER_SETUP.md) 8장에 적어 두었다.
 
 ```sql
--- 등록
 INSERT INTO devices (device_id, public_key, name)
 VALUES ('<device_id>', decode('<64자리 16진수 공개키>', 'hex'), 'living-room');
-
--- 비활성화 (활성 세션도 함께 종료)
-UPDATE devices SET is_active = false WHERE device_id = '<device_id>';
 ```
 
 ## gRPC 연결 흐름
 
-1. **`Handshake`** — `device_id`, epoch 밀리초 `timestamp_ms`, 일회용 16~32자리 16진수 `nonce`, Ed25519 서명을 보낸다. 서명 대상은 ASCII 문자열 `SKELETON-CONNECT-V1|<device_id>|<timestamp_ms>|<nonce>`다. 서버는 공개키로 서명을 확인하고, ±60초 시각 범위와 nonce 재사용 여부를 검증한 뒤 UUIDv7 `session_id`를 발급한다. 세션과 nonce는 `sessions` 테이블에 저장한다.
+1. **`Handshake`** — `device_id`, epoch 밀리초 `timestamp_ms`, 일회용 16~32자리 16진수 `nonce`, Ed25519 서명을 보낸다. 서명 대상은 ASCII 문자열 `SKELETON-CONNECT-V1|<device_id>|<timestamp_ms>|<nonce>`다. 서버는 공개키로 서명을 확인하고, ±60초 시각 범위와 nonce 재사용 여부를 검증한 뒤 UUIDv7 `session_id`를 발급한다. 세션과 nonce는 `sessions` 테이블에 저장한다. `device_id`는 소문자 UUID여야 한다.
 2. **`StreamKeypointBatches`** — 배치마다 아래 순서로 처리한다.
    - ID 형식, `batch_seq`, 배치·프레임 시각과 순서, 좌표 변환 크기, 관절 ID(0~16)·좌표·신뢰도 범위를 확인한다. 빈 배치는 거절한다.
    - `session_id`가 해당 기기의 활성 세션인지 확인한다.
    - 필수 필드인 `payload_signature`를 기기 공개키로 검증한다. 서명 대상은 엣지 `canonical.cpp`와 같은 `SKELETON-BATCH-V1` 정규화 바이트(`batch_signing_bytes`)다.
    - 세션 정보를 갱신하고 프레임 큐에 저장한다.
-3. **`BatchAck`** — 배치를 정상 수신하면 `success=true`(`error`는 빈 값)로 응답한다. 형식, 세션, 서명이 잘못된 배치는 `success=false`와 해당 오류를 돌려준다. DB 오류가 나면 `server temporarily unavailable`을 돌려준다.
+3. **`BatchAck`** — 배치를 정상 수신하면 `success=true`(`error`는 빈 값)로 응답하고, 서버 로그에 수신 기록을 남긴다. 형식, 세션, 서명이 잘못된 배치는 `success=false`와 해당 오류를 돌려준다. DB 오류가 나면 `server temporarily unavailable`을 돌려준다.
+
+```text
+received batch device=<device_id> seq=<batch_seq> id=<batch_id> frames=<프레임 수>
+```
 
 ## 프레임 큐
 
-큐는 기기마다 메모리에 하나씩 만들어지며, 서버를 종료하면 사라진다.
+큐는 기기마다 메모리에 하나씩 만들어지며, 서버를 종료하면 사라진다. 서버는 30fps를 기준으로 창을 만든다. 60프레임은 2초, 이동 간격 15프레임은 0.5초다. 엣지는 `--fps 30`으로 보내야 한다.
 
-- **저장:** 배치를 받으면 좌표에 `target_width`·`target_height`를 곱해 픽셀 좌표로 복원한다. 프레임마다 `capture_ts_ns`와 관절 17개의 `(x, y, confidence)`를 저장한다. 받지 못한 관절은 `(0, 0, 0)`이다.
+- **저장:** 배치를 받으면 좌표에 `target_width`·`target_height`를 곱해 픽셀 좌표로 복원한다. 프레임마다 `capture_ts_ns`, 배치를 받은 시각, 관절 17개의 `(x, y, confidence)`를 저장한다. 받지 못한 관절은 `(0, 0, 0)`이다.
 - **사람이 없는 프레임:** 저장하지 않고 건너뛴다. 15프레임 연속으로 사람이 없으면 그 기기의 큐를 비운다.
 - **보간:** 연속으로 빠진 프레임이 `MAX_INTERPOLATED_FRAMES` 이하면 앞뒤 프레임으로 선형 보간한다. 보간할 관절이 없으면 사람이 없는 프레임으로 취급한다.
 - **초기화:** 배치가 빠졌거나, 프레임이 한도보다 많이 빠졌거나, `frame_seq`가 역행했거나, 세션이 바뀌면 그 기기의 큐를 비우고 다시 모은다.
@@ -146,9 +106,11 @@ UPDATE devices SET is_active = false WHERE device_id = '<device_id>';
 
 채널 변환과 추론은 별도 스레드 하나에서 실행되므로 gRPC 수신을 막지 않는다. 모델 출력 두 값에 softmax를 적용해 두 번째 값을 낙상 확률로 쓴다. 낙상 확률이 0.6 이상인 결과가 3번 연속 나오면 낙상으로 판정하고 횟수를 초기화한다. 큐가 초기화되어 구간이 끊겨도 횟수를 초기화한다. 결과는 현재 로그로만 남긴다.
 
+`latency_ms`는 그 창의 마지막 프레임을 서버가 받은 시각부터 모델 결과가 나온 시각까지의 시간이다. 60프레임을 모으려고 기다린 시간은 넣지 않는다.
+
 ```text
-device=<device_id> ts=<capture_ts_ns> p_fall=0.912 streak=3/3
-fall detected: device=<device_id> ts=<capture_ts_ns> p_fall=0.912
+device=<device_id> ts=<capture_ts_ns> p_fall=0.912 streak=3/3 latency_ms=12.40
+fall detected: device=<device_id> ts=<capture_ts_ns> p_fall=0.912 latency_ms=12.40
 ```
 
 ## 세션 관리
@@ -160,16 +122,11 @@ fall detected: device=<device_id> ts=<capture_ts_ns> p_fall=0.912
 - `server_shutdown`: 서버가 종료됨. 비정상 종료로 남은 세션은 다음 시작 때 닫는다.
 - `device_disabled`: 기기가 비활성화됨
 
-## Proto 재생성 및 테스트
+## Proto 재생성
 
 스키마를 변경했을 때만 Python 스텁을 다시 생성한다. `ai_server`의 상위 폴더에서 실행한다.
 
 ```shell
 python -m pip install grpcio-tools==1.82.1
 python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. ai_server/proto/fall_inference.proto
-```
-
-
-```shell
-TEST_DATABASE_URL=postgresql://kpride:<비밀번호>@127.0.0.1:5432/kpride_test python -m unittest discover -s tests -v
 ```

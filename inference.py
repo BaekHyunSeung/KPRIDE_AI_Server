@@ -3,6 +3,7 @@ import ctypes
 import ctypes.util
 import logging
 import math
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -122,10 +123,11 @@ async def run_inference(frames: FrameQueue, model: FallModel, worker: ThreadPool
 
         streak = streak + 1 if probability >= FALL_THRESHOLD else 0
         captured = window[-1].capture_ts_ns
-        logger.info("device=%s ts=%d p_fall=%.3f streak=%d/%d",
-                    device_id, captured, probability, streak, FALL_CONFIRM_COUNT)
+        latency_ms = (time.monotonic_ns() - window[-1].received_at_ns) / 1_000_000
+        logger.info("device=%s ts=%d p_fall=%.3f streak=%d/%d latency_ms=%.2f",
+                    device_id, captured, probability, streak, FALL_CONFIRM_COUNT, latency_ms)
         if streak >= FALL_CONFIRM_COUNT:
-            logger.warning("fall detected: device=%s ts=%d p_fall=%.3f",
-                           device_id, captured, probability)
+            logger.warning("fall detected: device=%s ts=%d p_fall=%.3f latency_ms=%.2f",
+                           device_id, captured, probability, latency_ms)
             streak = 0
         streaks[device_id] = (window[STRIDE_FRAMES], streak)

@@ -10,9 +10,7 @@
 | Python | 시스템 기본이 3.12여도, 서버는 **3.10**으로 실행 |
 | TensorRT | 8.6.2 (`python3-libnvinfer`) |
 | 구성 | PostgreSQL만 Docker, 서버는 가상환경에서 직접 실행 |
-| Docker | 일반 계정. `sudo docker`로 빌드하지 않는다 |
-
-서버 전체를 Docker로 올리는 작업은 모델 입출력과 서버 기동이 확인된 뒤에 한다.
+| Docker | 일반 계정. `sudo docker`로 실행하지 않는다 |
 
 ## 0. 준비물
 
@@ -232,21 +230,68 @@ curl http://127.0.0.1:8000/health
 
 `{"status":"ok"}`이면 HTTP도 열린 것이다. `0 registered devices`는 아직 엣지를 등록하지 않았다는 뜻이다.
 
+### 7.1 엣지 프레임 속도를 서버에 맞춘다
+
+서버는 **1초에 30장**이 들어온다고 보고 낙상을 판단한다. 모델에 넣는 한 구간은 **60프레임**이고, 30fps이면 이 구간이 **2초**다. 이후에는 15프레임, 즉 0.5초마다 다음 결과를 낸다.
+
+엣지 프로그램 `bhoaneyes_edge`의 카메라 기본값은 **60fps**다. 기본값 그대로 보내면 서버는 60장을 1초 분량으로 받는다. 동작 속도가 학습 때와 달라지므로, 연결할 때 반드시 `--fps 30`을 붙인다.
+
+| 항목 | 서버가 기대하는 값 | 엣지 기본값 | 맞추는 방법 |
+| --- | --- | --- | --- |
+| 카메라 프레임 속도 | 30fps | 60fps | 실행 시 `--fps 30` |
+| 모델 입력 길이 | 사람 프레임 60장 | 배치는 보통 30장씩 전송 | 서버가 큐에서 60장을 모은다. 배치 크기는 그대로 둬도 된다 |
+| 첫 결과까지 | 사람이 보인 뒤 약 2초 | - | 30fps로 보내야 2초가 맞다 |
+
+확인할 내용:
+
+1. 엣지 실행 명령에 `--fps 30`이 있는지 본다.
+2. 엣지 시작 로그에 `camera started ... @30fps`가 보이는지 본다.
+3. 서버는 배치를 받을 때마다 `received batch ...`를 남긴다. 30fps이고 배치가 30장이면 대략 1초에 한 줄이다.
+
+배치 크기 `--batch-frames`는 기본 30을 유지해도 된다. 서버는 배치가 몇 장이든 사람 프레임 60장이 모이면 추론한다.
+
 ## 8. 엣지 기기 등록
 
-공개키는 서버가 아니라 **엣지**에 있다.
+서버는 미리 등록된 기기만 받는다. 등록은 “이 라즈베리파이가 우리 장비가 맞다”고 서버 DB에 적어 두는 작업이다. 등록하지 않으면 엣지가 연결을 시도해도 서버가 `unknown device`로 거절한다.
 
-엣지에서:
+### 8.1 등록에 필요한 값
+
+등록에는 값 두 개가 필요하다. 둘 다 **엣지(라즈베리파이)** 에 있다. Jetson에서 키를 만들지 않는다.
+
+| 값 | 무엇인가 | 어디에 있나 | 서버에 넣나 |
+| --- | --- | --- | --- |
+| `device_id` | 이 엣지를 구분하는 이름. `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 형태의 UUID | 엣지의 `config/devices.conf` 첫 칸 | 넣는다 |
+| 공개키 | 이 기기가 보낸 데이터가 맞는지 서버가 확인하는 열쇠. 16진수 64자리 | 엣지의 `keys/edge.pub`, 또는 `devices.conf` 둘째 칸 | 넣는다 |
+| 개인키 | 엣지가 서명할 때 쓰는 비밀 열쇠. 16진수 64자리 | 엣지의 `keys/edge.key` | **넣지 않는다. 파이 밖으로 복사하지 않는다** |
+
+공개키는 이미 16진수다. Base64로 바꾸지 않는다.
+
+`device_id`와 공개키는 한 쌍이다. 다른 기기의 공개키를 넣으면 서명이 맞지 않아 Handshake가 실패한다.
+
+### 8.2 엣지에서 값 확인
+
+라즈베리파이에서, 엣지 프로그램이 있는 폴더로 이동한 뒤 실행한다.
 
 ```shell
-cat keys/edge.pub
 cat config/devices.conf
+cat keys/edge.pub
 ```
 
-- `keys/edge.pub`: 공개키 16진수 64자리
-- `config/devices.conf`: `device_id`와 공개키
+`devices.conf`는 아래처럼 한 줄이다. 앞이 `device_id`, 뒤가 공개키다.
 
-파일이 없으면 엣지에서 키를 만든다.
+```text
+0193a0c0-7b2e-7c11-8d44-1a2b3c4d5e6f a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00
+```
+
+`keys/edge.pub`에는 공개키만 있다.
+
+```text
+a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00
+```
+
+위 두 값은 설명용 예시다. 실제 등록에는 그 파이에서 읽은 값을 넣는다.
+
+파일이 없으면 그 파이에서 키를 만든다. 이미 키가 있으면 다시 만들지 않는다. 다시 만들면 `device_id`와 키가 바뀌므로 서버에도 새 값을 다시 등록해야 한다.
 
 ```shell
 ./build/bhoaneyes_keygen \
@@ -255,25 +300,51 @@ cat config/devices.conf
   --registry-line-out config/devices.conf
 ```
 
-`keys/edge.key`는 개인키이므로 서버로 복사하지 않는다.
+실행하면 화면에 `device_id`와 `public_key`가 나온다. 이 두 값을 메모한다. `private_key`는 메모하거나 서버로 옮기지 않는다.
 
-서버 Jetson에서:
+### 8.3 Jetson DB에 넣기
+
+서버 Jetson에서 DB 화면을 연다. 서버 프로그램이 켜져 있어도 된다.
 
 ```shell
 cd ~/ai_server
 docker compose exec db psql -U kpride -d kpride
 ```
 
+프롬프트가 `kpride=#`로 바뀌면 SQL을 입력할 수 있는 상태다.
+
+아래 두 곳을 8.2에서 확인한 실제 값으로 바꾼 뒤 실행한다.
+
+- `<device_id>`: 파이의 UUID. 소문자 그대로, 따옴표 안에 넣는다.
+- `<64자리 16진수 공개키>`: 파이의 공개키. 따옴표 안에 넣는다. 앞에 `decode(`, 뒤에 `, 'hex')`가 있어야 한다.
+
 ```sql
 INSERT INTO devices (device_id, public_key, name)
-VALUES ('<device_id>', decode('<공개키 16진수 64자리>', 'hex'), 'living-room');
+VALUES ('0193a0c0-7b2e-7c11-8d44-1a2b3c4d5e6f', decode('a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00', 'hex'), 'living-room');
+```
 
+`living-room`은 사람이 알아보기 위한 이름이다. 원하는 이름으로 바꿔도 된다.
+
+입력이 성공하면 `INSERT 0 1`이 나온다. 이어서 등록 여부를 확인한다.
+
+```sql
 SELECT device_id, name, is_active FROM devices;
 ```
 
-`psql`은 `\q`로 나간다. 등록은 서버를 재시작하지 않아도 적용된다.
+방금 넣은 `device_id`가 보이고 `is_active`가 `t`이면 등록된 것이다. 확인이 끝나면 `\q`를 입력해 DB 화면에서 나간다.
 
-기기를 막으려면:
+등록은 서버를 재시작하지 않아도 바로 적용된다. 서버를 다시 켜면 시작 로그의 `registered devices` 숫자가 1 이상으로 바뀐다.
+
+### 8.4 등록이 안 될 때
+
+| 화면 메시지 | 의미 | 할 일 |
+| --- | --- | --- |
+| `INSERT 0 1` | 등록 성공 | 9장으로 가서 엣지를 연결한다 |
+| `duplicate key` / `already exists` | 같은 `device_id`나 같은 공개키가 이미 있다 | `SELECT`로 기존 값을 확인한다. 같은 파이면 다시 넣지 않아도 된다 |
+| `invalid input syntax for type uuid` | `device_id` 형식이 틀렸다 | 하이픈이 있는 UUID인지, 공개키를 `device_id` 자리에 넣지 않았는지 본다 |
+| `public_key` 길이 오류 | 공개키가 64자리 16진수가 아니다 | `keys/edge.pub` 값을 다시 복사한다. 빈칸이나 줄바꿈이 들어가지 않게 한다 |
+
+기기를 더 이상 받지 않으려면:
 
 ```sql
 UPDATE devices SET is_active = false WHERE device_id = '<device_id>';
@@ -287,15 +358,25 @@ UPDATE devices SET is_active = false WHERE device_id = '<device_id>';
 <Jetson IP>:50051
 ```
 
-서버는 30fps 기준이므로 엣지는 `--fps 30`으로 실행한다. 현재 엣지 기본값은 60fps다.
+7.1절대로 `--fps 30`을 붙인다. 예시는 아래와 같다. 경로는 그 파이의 실제 위치에 맞춘다.
 
-연결되면 서버 로그에 추론 결과가 나온다.
-
-```text
-device=<device_id> ts=<촬영 시각> p_fall=0.123 streak=0/3
+```shell
+./build/bhoaneyes_edge \
+  --server <Jetson IP>:50051 \
+  --device-id <8.2에서 확인한 device_id> \
+  --private-key keys/edge.key \
+  --model models/yolov8.hef \
+  --fps 30
 ```
 
-사람이 화면에 들어온 뒤 약 2초가 지나야 첫 결과가 나온다. 결과는 현재 로그로만 남는다.
+연결되면 서버 로그에 수신 기록과 추론 결과가 나온다.
+
+```text
+received batch device=<device_id> seq=<batch_seq> id=<batch_id> frames=30
+device=<device_id> ts=<촬영 시각> p_fall=0.123 streak=0/3 latency_ms=12.40
+```
+
+사람이 화면에 들어온 뒤 약 2초가 지나야 첫 결과가 나온다. `latency_ms`는 그 구간의 마지막 프레임을 서버가 받은 뒤 결과가 나오기까지의 시간이다. 결과는 현재 로그로만 남는다.
 
 ## 10. 다른 Jetson에 다시 올릴 때
 
@@ -349,8 +430,10 @@ docker compose down -v
 | `No module named 'ai_server'` | `~/ai_server` 안에서 실행했다. `cd ~` 후 `python -m ai_server.main`으로 실행한다. |
 | `permission denied` while connecting to Docker | `docker` 그룹 추가 후 다시 로그인하지 않았다. 2.3절을 진행한다. |
 | `password authentication failed` | `.env`의 두 비밀번호가 다르거나, DB를 만든 뒤 비밀번호를 바꿨다. |
-| 엣지 Handshake 실패 `unknown device` | 그 Jetson DB에 기기가 없다. 8장을 진행한다. |
-| 추론 결과가 없음 | 사람 프레임 60개가 필요하다. 엣지가 `--fps 30`인지, 사람이 보이는지 확인한다. |
+| 엣지 Handshake 실패 `unknown device` | 그 Jetson DB에 기기가 없다. 8장 순서대로 `device_id`와 공개키를 등록한다. |
+| 엣지 Handshake 실패 `handshake timestamp outside allowed range` | 파이와 Jetson 시계가 60초 넘게 차이 난다. 두 장비 시각을 맞춘다. |
+| 서버에 `received batch`가 없음 | 엣지가 이 Jetson IP의 50051로 붙었는지, 8장 등록이 됐는지 확인한다. |
+| 추론 결과가 없음 | 사람 프레임 60개가 필요하다. 7.1절대로 엣지가 `--fps 30`인지, 사람이 보이는지 확인한다. |
 
 ## 13. 실행 순서 요약
 
@@ -362,7 +445,7 @@ docker compose down -v
 6. `python3.10` 가상환경을 만들고 TensorRT import를 확인한다.
 7. 그 Jetson에서 `trtexec`로 엔진을 만들고 `[I] PASSED`를 확인한다.
 8. `cd ~` 후 `python -m ai_server.main`으로 서버를 켠다.
-9. `/health`를 확인한다.
-10. 엣지의 `device_id`와 공개키를 DB에 등록한다.
+9. `/health`를 확인하고, 엣지는 7.1절대로 30fps에 맞춘다.
+10. 파이에서 `device_id`와 공개키를 확인한 뒤, 8장 순서대로 Jetson DB에 등록한다.
 11. 엣지를 `<Jetson IP>:50051`, `--fps 30`으로 연결한다.
-12. 서버 로그에서 `p_fall`을 확인한다.
+12. 서버 로그에서 `received batch`와 `p_fall`, `latency_ms`를 확인한다.

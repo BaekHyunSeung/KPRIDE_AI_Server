@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import deque
 from itertools import islice
 from typing import NamedTuple
@@ -18,17 +19,18 @@ logger = logging.getLogger("uvicorn.error")
 
 class QueuedFrame(NamedTuple):
     capture_ts_ns: int
+    received_at_ns: int  # monotonic clock when the batch arrived
     # (x, y, confidence) in target pixels, indexed by joint_id.
     keypoints: tuple[tuple[float, float, float], ...]
 
 
-def _restore(frame: pb.SkeletonFrame, width: int, height: int) -> QueuedFrame:
+def _restore(frame: pb.SkeletonFrame, width: int, height: int, received_at_ns: int) -> QueuedFrame:
     if not frame.keypoints:
-        return QueuedFrame(frame.capture_ts_ns, ())
+        return QueuedFrame(frame.capture_ts_ns, received_at_ns, ())
     joints = [MISSING_JOINT] * NUM_JOINTS
     for point in frame.keypoints:
         joints[point.joint_id] = (point.x * width, point.y * height, point.confidence)
-    return QueuedFrame(frame.capture_ts_ns, tuple(joints))
+    return QueuedFrame(frame.capture_ts_ns, received_at_ns, tuple(joints))
 
 
 def _interpolate(before: QueuedFrame, after: QueuedFrame, count: int) -> list[QueuedFrame]:
@@ -44,7 +46,7 @@ def _interpolate(before: QueuedFrame, after: QueuedFrame, count: int) -> list[Qu
             for pair in pairs
         ) if any(pairs) else ()
         elapsed = (after.capture_ts_ns - before.capture_ts_ns) * step // steps
-        filled.append(QueuedFrame(before.capture_ts_ns + elapsed, keypoints))
+        filled.append(QueuedFrame(before.capture_ts_ns + elapsed, after.received_at_ns, keypoints))
     return filled
 
 
@@ -98,16 +100,17 @@ class FrameQueue:
             self._reset(batch.device_id, device, "frame_seq went backwards")
         device.last_batch_seq = batch.batch_seq
 
+        received_at_ns = time.monotonic_ns()
         width = batch.coord_transform.target_width
         height = batch.coord_transform.target_height
         for source in batch.frames:
-            frame = _restore(source, width, height)
+            frame = _restore(source, width, height, received_at_ns)
             if device.last_frame_seq is not None:
                 gap = source.frame_seq - device.last_frame_seq - 1
                 if gap > self.max_gap:
                     self._reset(batch.device_id, device, f"{gap} consecutive frames missing")
                 elif gap:
-                    before = QueuedFrame(0, ()) if device.absent else device.frames[-1]
+                    before = QueuedFrame(0, 0, ()) if device.absent else device.frames[-1]
                     for filled in _interpolate(before, frame, gap):
                         device.store(filled)
             device.store(frame)
